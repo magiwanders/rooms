@@ -61,24 +61,41 @@ const gl = canvas.getContext('webgl2', { antialias: false, depth: false, stencil
 if (!gl) fatal('WebGL2 is not available in this browser.\nTurn on hardware acceleration in the browser settings (chrome://gpu shows its state).');
 globalThis.__gl = gl;
 
-function program(vs, fs) {
+// Shaders compile without blocking: the raytracer can take seconds to compile (ANGLE's
+// Direct3D backend on Windows was the worst), and a page stuck in a blocking compile freezes
+// and gets the GPU process killed by its watchdog. With KHR_parallel_shader_compile the
+// frame loop polls COMPLETION_STATUS_KHR and only uses a program once it is done.
+const parallel = gl.getExtension('KHR_parallel_shader_compile');
+function startProgram(vs, fs) {
   const p = gl.createProgram();
-  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+  const shaders = [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]].map(([type, src]) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src);
     gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader error: ' + gl.getShaderInfoLog(s));
     gl.attachShader(p, s);
-  }
+    return s;
+  });
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link error: ' + gl.getProgramInfoLog(p));
+  return { p, shaders, loc: null };
+}
+// true once it is compiled and linked (then fills prog.loc); throws if it failed
+function programReady(prog) {
+  if (prog.loc) return true;
+  const { p } = prog;
+  if (parallel && !gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR)) return false;
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    for (const s of prog.shaders)
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader error: ' + gl.getShaderInfoLog(s));
+    throw new Error('link error: ' + gl.getProgramInfoLog(p));
+  }
   const loc = {};
   const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
   for (let i = 0; i < n; i++) {
     const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, '');
     loc[name] = gl.getUniformLocation(p, name);
   }
-  return { p, loc };
+  prog.loc = loc;
+  return true;
 }
 
 function floatTex(w, h, internal, format) {
@@ -100,10 +117,14 @@ let dataTex = null, dataRows = 0, dataBuf = new Float32Array(0);
 // accumulation ping-pong targets
 let acc = [];
 let sinceSetup = 0; // frames drawn since setupGL (the first one may include driver warm-up)
+let glReady = false, compileT0 = 0, compileSlow = false; // shaders compiled; when they started; slow-compile error shown
 function setupGL() {
   if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('this GPU/browser cannot render to float textures (EXT_color_buffer_float)');
-  traceP = program(VERT, TRACE);
-  showP = program(VERT, SHOW);
+  glReady = false;
+  compileSlow = false;
+  compileT0 = performance.now();
+  traceP = startProgram(VERT, TRACE);
+  showP = startProgram(VERT, SHOW);
   gl.bindVertexArray(gl.createVertexArray());
   occTex = gl.createTexture();
   occVersion = -1;
@@ -460,8 +481,8 @@ let shiftMoved = 0;
 let pushDir = 1, pushStart = 0, repeatTimeout, repeatInterval;
 
 function updateStart() {
-  startEl.textContent = 'click to capture';
-  startEl.style.display = touchMode || locked || errEl.style.display === 'block' ? 'none' : 'block';
+  startEl.textContent = glReady ? 'click to capture' : 'compiling shaders…';
+  startEl.style.display = (glReady && (touchMode || locked)) || errEl.style.display === 'block' ? 'none' : 'block';
 }
 
 // Holding a click repeats it, with steps growing logarithmically with hold time:
@@ -907,12 +928,41 @@ function probeFrame(t0) {
   console.info(`rooms: a frame took ${Math.round(ms)} ms, rendering at ${RES[i]}p`);
 }
 
+// Called each animation frame until the shaders are ready. Without the parallel-compile
+// extension the first call blocks until they are (as before).
+const COMPILE_WARN_MS = 10000;
+function pollShaders(now) {
+  try {
+    if (!programReady(traceP) || !programReady(showP)) {
+      if (!compileSlow && now - compileT0 > COMPILE_WARN_MS) {
+        compileSlow = true;
+        const flags = /Edg\//.test(navigator.userAgent) ? 'edge://flags' : 'chrome://flags';
+        showError('the graphics driver is taking very long to compile the shaders.\n'
+          + 'On Windows, Chrome and Edge translate WebGL to Direct3D by default, which can be very slow here. '
+          + `Try Vulkan instead: open ${flags}, set "Choose ANGLE graphics backend" to Vulkan, and restart the browser.\n`
+          + 'rooms keeps waiting and starts if the compile finishes.');
+      }
+      return false;
+    }
+  } catch (err) {
+    fatal(`could not compile the shaders: ${err.message}`);
+  }
+  glReady = true;
+  const ms = Math.round(performance.now() - compileT0);
+  globalThis.__compileMs = ms;
+  console.info(`rooms: shaders ready in ${ms} ms` + (parallel ? '' : ' (blocking: no KHR_parallel_shader_compile)'));
+  if (compileSlow) hideError(); else updateStart();
+  frames = 0; fpsT = last = now; // the wait is not a slow frame
+  return true;
+}
+
 let crashed = false;
 function loop(now) {
   requestAnimationFrame(loop); // first, so an error below can't stop the loop
   const dt = Math.max(0, (now - last) / 1000);
   last = now;
   if (ctxLost) return;
+  if (!glReady && (dead || !pollShaders(now))) return;
   try {
     if (look[0] || look[1] || lookRate[0] || lookRate[1]) {
       const c = (a) => Math.sign(a) * Math.abs(a) ** 1.6; // gentle near the centre
